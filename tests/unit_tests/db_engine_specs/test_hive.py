@@ -155,6 +155,78 @@ def test_df_to_sql_escapes_like_wildcards(mocker: MockerFixture) -> None:
     assert "ESCAPE" in sql
 
 
+def test_df_to_sql_table_schema_name_cannot_inject(mocker: MockerFixture) -> None:
+    """
+    Regression test for SWARM-SUP-SQLI-HIVE (issue #10).
+
+    The ``replace`` upload strategy interpolates the target table into the
+    ``DROP TABLE`` / ``CREATE TABLE`` statements via ``str(table)``. ``Table``'s
+    ``__str__`` percent-encodes every identifier part, so a crafted
+    table/schema name cannot introduce SQL metacharacters (quotes, semicolons,
+    backticks, whitespace) that would break out of the identifier and inject a
+    second statement. This proves the reported injection is not reachable.
+    """
+    import re
+
+    import pandas as pd
+
+    from superset.db_engine_specs.hive import HiveEngineSpec
+    from superset.sql.parse import Table
+
+    executed: list[str] = []
+
+    engine = mocker.MagicMock()
+    engine.execute.side_effect = lambda statement, **kwargs: executed.append(
+        str(statement)
+    )
+    engine_ctx = mocker.MagicMock()
+    engine_ctx.__enter__ = mocker.MagicMock(return_value=engine)
+    engine_ctx.__exit__ = mocker.MagicMock(return_value=False)
+    mocker.patch.object(HiveEngineSpec, "get_engine", return_value=engine_ctx)
+    mocker.patch(
+        "superset.db_engine_specs.hive.upload_to_s3", return_value="s3a://bucket/loc"
+    )
+    mocker.patch("superset.db_engine_specs.hive.pq")
+    mocker.patch("superset.db_engine_specs.hive.pa")
+    tmp = mocker.patch("superset.db_engine_specs.hive.tempfile.NamedTemporaryFile")
+    tmp.return_value.__enter__.return_value.name = "upload.parquet"
+    mocker.patch("superset.db_engine_specs.hive.g")
+    app = mocker.patch("superset.db_engine_specs.hive.app")
+    app.config = {
+        "UPLOAD_FOLDER": "upload_folder",
+        "CSV_TO_HIVE_UPLOAD_DIRECTORY_FUNC": lambda *args: "prefix/",
+    }
+
+    evil_table = "t`; DROP TABLE important; --"
+    evil_schema = "s` LOCATION 'x'; --"
+
+    HiveEngineSpec.df_to_sql(
+        database=mocker.MagicMock(),
+        table=Table(evil_table, evil_schema),
+        df=pd.DataFrame({"a": [1]}),
+        to_sql_kwargs={"if_exists": "replace"},
+    )
+
+    # DROP + CREATE were emitted.
+    assert len(executed) == 2
+
+    # The interpolated identifier is percent-encoded down to a single token made
+    # only of URL-safe characters; every SQL metacharacter is escaped away.
+    encoded = str(Table(evil_table, evil_schema))
+    assert re.fullmatch(r"[A-Za-z0-9_.\-~%]+", encoded)
+    assert "%60" in encoded  # backtick -> %60
+    assert "%3B" in encoded  # semicolon -> %3B
+    assert "%20" in encoded  # space -> %20
+    assert "%27" in encoded  # single quote -> %27
+
+    for sql in executed:
+        assert encoded in sql
+        # The raw injection payload (with live metacharacters) never appears.
+        assert "DROP TABLE important" not in sql
+        assert "; --" not in sql
+        assert "LOCATION 'x'" not in sql
+
+
 def test_partition_query_escapes_identifiers() -> None:
     """
     Test that ``_partition_query`` correctly backtick-quotes table and schema names
