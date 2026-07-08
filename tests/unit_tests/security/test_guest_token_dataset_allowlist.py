@@ -196,6 +196,56 @@ def test_raise_for_access_malformed_datasets_claim_blocks_access() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Regression: SWARM-SUP-EMBED-GUEST — an embedded guest must not read a dataset
+# outside its allowed scope. Exercises the guest data entry point
+# (``query_context``) rather than the bare ``datasource`` kwarg, so the check
+# is verified on the path a real embedded chart-data request travels.
+# ---------------------------------------------------------------------------
+
+
+def _guest_query_context(dataset_id: int) -> MagicMock:
+    """A query_context whose datasource is the dataset the guest requests."""
+    qc = MagicMock()
+    qc.datasource = _make_datasource(dataset_id=dataset_id)
+    qc.form_data = {"dashboardId": 1}
+    return qc
+
+
+def test_query_context_out_of_scope_dataset_refused_for_guest() -> None:
+    """SWARM-SUP-EMBED-GUEST: a guest whose token allowlists datasets [7, 8]
+    must be refused when a chart-data (query_context) request targets an
+    out-of-scope dataset (id=99)."""
+    from superset.security import manager as manager_module
+    from superset.security.manager import SupersetSecurityManager
+
+    guest_user = _make_guest_user(datasets=[7, 8])
+    sm = _sm_for_access_test(guest_user)
+    query_context = _guest_query_context(dataset_id=99)
+
+    # The guest is not tampering with the saved chart payload; isolate the
+    # dataset-scope gate from the "cannot modify chart payload" gate.
+    with patch.object(manager_module, "query_context_modified", return_value=False):
+        with pytest.raises(SupersetSecurityException):
+            SupersetSecurityManager.raise_for_access(sm, query_context=query_context)
+
+
+def test_query_context_in_scope_dataset_allowed_for_guest() -> None:
+    """SWARM-SUP-EMBED-GUEST: an in-scope dataset (id=7) must remain accessible
+    through the query_context path, preserving embedded functionality."""
+    from superset.security import manager as manager_module
+    from superset.security.manager import SupersetSecurityManager
+
+    guest_user = _make_guest_user(datasets=[7, 8])
+    sm = _sm_for_access_test(guest_user)
+    query_context = _guest_query_context(dataset_id=7)
+
+    with patch.object(manager_module, "query_context_modified", return_value=False):
+        SupersetSecurityManager.raise_for_access(  # no exception
+            sm, query_context=query_context
+        )
+
+
+# ---------------------------------------------------------------------------
 # GuestTokenCreateSchema — datasets field
 # ---------------------------------------------------------------------------
 
