@@ -85,6 +85,28 @@ def upload_to_s3(filename: str, upload_prefix: str, table: Table) -> str:
     return location
 
 
+def _quote_hive_identifier(identifier: Any) -> str:
+    """
+    Quote a single Hive identifier with backticks.
+
+    An embedded backtick is escaped by doubling it, which is how Hive quotes
+    identifiers. This must be used whenever an untrusted identifier (table,
+    schema or column name) is interpolated into a DDL/DML statement.
+    """
+    return "`" + str(identifier).replace("`", "``") + "`"
+
+
+def _quote_hive_table(table: Table) -> str:
+    """
+    Return a fully qualified, safely backtick-quoted Hive table name.
+    """
+    return ".".join(
+        _quote_hive_identifier(part)
+        for part in (table.catalog, table.schema, table.table)
+        if part
+    )
+
+
 class HiveEngineSpec(PrestoEngineSpec):
     """Reuses PrestoEngineSpec functionality."""
 
@@ -234,7 +256,7 @@ class HiveEngineSpec(PrestoEngineSpec):
                 catalog=table.catalog,
                 schema=table.schema,
             ) as engine:
-                engine.execute(text(f"DROP TABLE IF EXISTS {str(table)}"))
+                engine.execute(text(f"DROP TABLE IF EXISTS {_quote_hive_table(table)}"))
 
         def _get_hive_type(dtype: np.dtype[Any]) -> str:
             hive_type_by_dtype = {
@@ -247,7 +269,8 @@ class HiveEngineSpec(PrestoEngineSpec):
             return hive_type_by_dtype.get(dtype, "STRING")
 
         schema_definition = ", ".join(
-            f"`{name}` {_get_hive_type(dtype)}" for name, dtype in df.dtypes.items()
+            f"{_quote_hive_identifier(name)} {_get_hive_type(dtype)}"
+            for name, dtype in df.dtypes.items()
         )
 
         with tempfile.NamedTemporaryFile(
@@ -263,7 +286,7 @@ class HiveEngineSpec(PrestoEngineSpec):
                 engine.execute(
                     text(
                         f"""
-                        CREATE TABLE {str(table)} ({schema_definition})
+                        CREATE TABLE {_quote_hive_table(table)} ({schema_definition})
                         STORED AS PARQUET
                         LOCATION :location
                         """

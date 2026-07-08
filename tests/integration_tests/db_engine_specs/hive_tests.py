@@ -201,7 +201,7 @@ def test_df_to_sql_if_exists_replace(mock_upload_to_s3, mock_g):
 
     assert_any_call_with_text(
         mock_execute,
-        f"DROP TABLE IF EXISTS {table_name}",
+        f"DROP TABLE IF EXISTS `{table_name}`",
     )
     app.config = config
 
@@ -231,8 +231,54 @@ def test_df_to_sql_if_exists_replace_with_schema(mock_upload_to_s3, mock_g):
         )
 
     assert_any_call_with_text(
-        mock_execute, f"DROP TABLE IF EXISTS {schema}.{table_name}"
+        mock_execute, f"DROP TABLE IF EXISTS `{schema}`.`{table_name}`"
     )
+    app.config = config
+
+
+@mock.patch("superset.db_engine_specs.hive.g", spec={})
+@mock.patch("superset.db_engine_specs.hive.upload_to_s3")
+def test_df_to_sql_escapes_identifiers(mock_upload_to_s3, mock_g):
+    """
+    A crafted table, schema or column name must be safely backtick-quoted and
+    cannot break out of the identifier to inject SQL.
+    """
+    config = app.config.copy()
+    mock_upload_to_s3.return_value = "mock-location"
+    mock_g.user = True
+    mock_database = mock.MagicMock()
+    mock_execute = mock.MagicMock(return_value=True)
+    mock_database.get_sqla_engine.return_value.__enter__.return_value.execute = (
+        mock_execute
+    )
+
+    malicious_table = "evil`) LOCATION 's3://x' --"
+    malicious_schema = "s`; DROP TABLE users; --"
+    malicious_column = "c`, injected STRING) STORED AS PARQUET --"
+
+    with app.app_context():
+        HiveEngineSpec.df_to_sql(
+            mock_database,
+            Table(table=malicious_table, schema=malicious_schema),
+            pd.DataFrame(columns=[malicious_column]),
+            {"if_exists": "replace", "header": 1, "na_values": "mock", "sep": "mock"},
+        )
+
+    # backticks are doubled and the whole identifier stays wrapped in backticks,
+    # so nothing escapes into executable SQL.
+    quoted_table = "`s``; DROP TABLE users; --`.`evil``) LOCATION 's3://x' --`"
+    quoted_column = "`c``, injected STRING) STORED AS PARQUET --`"
+
+    assert_any_call_with_text(mock_execute, f"DROP TABLE IF EXISTS {quoted_table}")
+
+    executed = [
+        call.args[0].text
+        for call in mock_execute.call_args_list
+        if hasattr(call.args[0], "text")
+    ]
+    create_stmt = next(stmt for stmt in executed if "CREATE TABLE" in stmt)
+    assert quoted_table in create_stmt
+    assert quoted_column in create_stmt
     app.config = config
 
 
