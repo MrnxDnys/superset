@@ -37,7 +37,7 @@ from superset.utils.database import (
     get_example_database,
 )  # noqa: F401
 from superset.utils import core as utils, json
-from superset.models.sql_lab import Query
+from superset.models.sql_lab import Query, TabState
 
 from superset.sql.parse import SQLScript
 from tests.integration_tests.base_tests import SupersetTestCase
@@ -162,6 +162,54 @@ class TestSqlLabApi(SupersetTestCase):
             json=data,
         )
         assert resp.status_code == 404
+
+    @mock.patch.dict(
+        "superset.extensions.feature_flag_manager._feature_flags",
+        {"SQLLAB_BACKEND_PERSISTENCE": True},
+        clear=True,
+    )
+    def test_put_tab_state_rejects_mass_assignment(self):
+        """PUT should only update allow-listed fields, never user_id/id."""
+        self.login(ADMIN_USERNAME)
+        data = {
+            "queryEditor": json.dumps(
+                {
+                    "title": "Untitled Query 4",
+                    "dbId": 1,
+                    "schema": None,
+                    "autorun": False,
+                    "sql": "SELECT ...",
+                    "queryLimit": 1000,
+                }
+            )
+        }
+        resp = self.get_json_resp("/tabstateview/", data=data)
+        tab_state_id = resp["id"]
+
+        original_owner_id = (
+            db.session.query(TabState.user_id).filter_by(id=tab_state_id).scalar()
+        )
+
+        # attempt to update an allow-listed field alongside protected fields
+        resp = self.client.put(
+            f"/tabstateview/{tab_state_id}",
+            data={
+                "sql": json.dumps("SELECT 2"),
+                "user_id": json.dumps(original_owner_id + 42),
+                "id": json.dumps(tab_state_id + 1000),
+            },
+        )
+        assert resp.status_code == 200
+
+        tab_state = db.session.query(TabState).filter_by(id=tab_state_id).one()
+        # allow-listed field is applied
+        assert tab_state.sql == "SELECT 2"
+        # protected fields are untouched
+        assert tab_state.user_id == original_owner_id
+        assert tab_state.id == tab_state_id
+
+        db.session.query(TabState).filter_by(id=tab_state_id).delete()
+        db.session.commit()
 
     @mock.patch.dict(
         "superset.extensions.feature_flag_manager._feature_flags",
