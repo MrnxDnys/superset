@@ -387,6 +387,8 @@
   },
   "overrides": {
     "uuid": "$uuid",
+    "js-yaml@^3.0.0": "3.15.0",
+    "js-yaml@^4.0.0": "4.2.0",
     "core-js": "^3.38.1",
     "dompurify": "^3.4.11",
     "esbuild": "^0.28.1",
