@@ -102,6 +102,39 @@ def test_api_key_view_menu_is_admin_only() -> None:
     assert "ApiKey" in SupersetSecurityManager.ADMIN_ONLY_VIEW_MENUS
 
 
+def test_semantic_views_in_gamma_read_only_model_views() -> None:
+    """Regression test: semantic layer/view menus must be Gamma read-only.
+
+    'SemanticLayer' and 'SemanticView' expose write endpoints for managing the
+    semantic layer (a data-modeling construct analogous to Dataset/Datasource).
+    They must live in GAMMA_READ_ONLY_MODEL_VIEWS so that write permissions are
+    restricted to Alpha+; omitting them lets a Gamma user create/edit/delete
+    semantic layers and views (privilege escalation, SWARM-SUP-PRIVESC-01).
+    """
+    assert "SemanticLayer" in SupersetSecurityManager.GAMMA_READ_ONLY_MODEL_VIEWS
+    assert "SemanticView" in SupersetSecurityManager.GAMMA_READ_ONLY_MODEL_VIEWS
+
+
+def test_semantic_view_write_is_alpha_only_not_gamma(app_context: None) -> None:
+    """Verify can_write on semantic view menus is Alpha-only and denied to Gamma."""
+    from superset.extensions import appbuilder
+
+    sm = SupersetSecurityManager(appbuilder)
+
+    for view_menu in ("SemanticLayer", "SemanticView"):
+        write_pvm = MagicMock()
+        write_pvm.permission.name = "can_write"
+        write_pvm.view_menu.name = view_menu
+        assert sm._is_alpha_only(write_pvm) is True
+        assert sm._is_gamma_pvm(write_pvm) is False
+
+        read_pvm = MagicMock()
+        read_pvm.permission.name = "can_read"
+        read_pvm.view_menu.name = view_menu
+        assert sm._is_alpha_only(read_pvm) is False
+        assert sm._is_gamma_pvm(read_pvm) is True
+
+
 def test_is_gamma_pvm_allows_copy_clipboard(app_context: None) -> None:
     """Verify _is_gamma_pvm returns True for can_copy_clipboard."""
     from superset.extensions import appbuilder
