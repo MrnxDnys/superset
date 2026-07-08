@@ -52,6 +52,26 @@ def _get_owner_id(tab_state_id: int) -> int:
 
 
 class TabStateView(BaseSupersetView):
+    # Fields a user is allowed to update on their own tab state via ``put``.
+    # This is an explicit allow-list to prevent mass assignment of sensitive
+    # columns such as ``id``, ``user_id`` or the audit fields.
+    EDITABLE_ATTRIBUTES = frozenset(
+        {
+            "autorun",
+            "catalog",
+            "database_id",
+            "extra_json",
+            "hide_left_bar",
+            "label",
+            "latest_query_id",
+            "query_limit",
+            "saved_query_id",
+            "schema",
+            "sql",
+            "template_params",
+        }
+    )
+
     @has_access_api
     @expose("/", methods=("POST",))
     def post(self) -> FlaskResponse:
@@ -153,7 +173,11 @@ class TabStateView(BaseSupersetView):
             return Response(status=403)
 
         try:
-            fields = {k: json.loads(v) for k, v in request.form.to_dict().items()}
+            fields = {
+                k: json.loads(v)
+                for k, v in request.form.to_dict().items()
+                if k in self.EDITABLE_ATTRIBUTES
+            }
             db.session.query(TabState).filter_by(id=tab_state_id).update(fields)
             db.session.commit()
             return json_success(json.dumps(tab_state_id))
