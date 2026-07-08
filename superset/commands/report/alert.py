@@ -193,24 +193,39 @@ class AlertCommand(BaseCommand):
             database=self._report_schedule.database
         )
         rendered_sql = sql_template.process_template(self._report_schedule.sql)
-        try:
-            limited_rendered_sql = self._report_schedule.database.apply_limit_to_sql(
-                rendered_sql, ALERT_SQL_LIMIT
-            )
 
-            if app.config["MUTATE_ALERT_QUERY"]:
+        executor, username = get_executor(  # pylint: disable=unused-variable
+            executors=app.config["ALERT_REPORTS_EXECUTORS"],
+            model=self._report_schedule,
+        )
+        user = security_manager.find_user(username)
+        with override_user(user):
+            # Enforce the executor's data-access permissions on the alert query so
+            # that an alert cannot read data its owner is not entitled to. This
+            # mirrors the strict per-table dataset-match scoping SQL Lab applies to
+            # raw SQL execution. Raised as a SupersetSecurityException (outside the
+            # generic query-error handling below) so it is neither retried nor
+            # masked, and fails closed. See SECURITY.md ("database and table
+            # access" object-level authorization).
+            security_manager.raise_for_access(
+                database=self._report_schedule.database,
+                sql=rendered_sql,
+                force_dataset_match=True,
+            )
+            try:
                 limited_rendered_sql = (
-                    self._report_schedule.database.mutate_sql_based_on_config(
-                        limited_rendered_sql
+                    self._report_schedule.database.apply_limit_to_sql(
+                        rendered_sql, ALERT_SQL_LIMIT
                     )
                 )
 
-            executor, username = get_executor(  # pylint: disable=unused-variable
-                executors=app.config["ALERT_REPORTS_EXECUTORS"],
-                model=self._report_schedule,
-            )
-            user = security_manager.find_user(username)
-            with override_user(user):
+                if app.config["MUTATE_ALERT_QUERY"]:
+                    limited_rendered_sql = (
+                        self._report_schedule.database.mutate_sql_based_on_config(
+                            limited_rendered_sql
+                        )
+                    )
+
                 start = default_timer()
                 df = self._report_schedule.database.get_df(sql=limited_rendered_sql)
                 stop = default_timer()
@@ -220,16 +235,18 @@ class AlertCommand(BaseCommand):
                     (stop - start) * 1000.0,
                 )
                 return df
-        except SoftTimeLimitExceeded as ex:
-            logger.warning("A timeout occurred while executing the alert query: %s", ex)
-            raise AlertQueryTimeout() from ex
-        except Exception as ex:
-            logger.warning("An error occurred when running alert query")
-            # The exception message here can reveal to much information to malicious
-            # users, so we raise a generic message.
-            raise AlertQueryError(
-                message=_("An error occurred when running alert query")
-            ) from ex
+            except SoftTimeLimitExceeded as ex:
+                logger.warning(
+                    "A timeout occurred while executing the alert query: %s", ex
+                )
+                raise AlertQueryTimeout() from ex
+            except Exception as ex:
+                logger.warning("An error occurred when running alert query")
+                # The exception message here can reveal to much information to
+                # malicious users, so we raise a generic message.
+                raise AlertQueryError(
+                    message=_("An error occurred when running alert query")
+                ) from ex
 
     def validate(self) -> None:
         """

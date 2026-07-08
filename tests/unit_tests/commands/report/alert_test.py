@@ -24,7 +24,65 @@ from pytest_mock import MockerFixture
 
 from superset.commands.report.alert import AlertCommand
 from superset.commands.report.exceptions import AlertValidatorConfigError
+from superset.errors import ErrorLevel, SupersetError, SupersetErrorType
+from superset.exceptions import SupersetSecurityException
 from superset.reports.models import ReportScheduleValidatorType, ReportState
+
+
+def test_execute_query_enforces_owner_data_access(mocker: MockerFixture) -> None:
+    """The alert query path must enforce the executor's data-access permissions.
+
+    An alert must not be able to read data its owner (the executor) is not
+    entitled to, so ``_execute_query`` runs ``raise_for_access`` (with the same
+    strict scoping SQL Lab uses) before touching the database. A denial must
+    propagate as a ``SupersetSecurityException`` and the query must not run.
+    """
+    template_processor = mocker.MagicMock()
+    template_processor.process_template.return_value = (
+        "SELECT count(*) FROM secret_table"
+    )
+    mocker.patch(
+        "superset.commands.report.alert.jinja_context.get_template_processor",
+        return_value=template_processor,
+    )
+    mocker.patch(
+        "superset.commands.report.alert.get_executor",
+        return_value=("OWNER", "owner_username"),
+    )
+    mocker.patch(
+        "superset.commands.report.alert.security_manager.find_user",
+        return_value=mocker.MagicMock(),
+    )
+    mocker.patch("superset.commands.report.alert.override_user")
+    raise_for_access = mocker.patch(
+        "superset.commands.report.alert.security_manager.raise_for_access",
+        side_effect=SupersetSecurityException(
+            SupersetError(
+                error_type=SupersetErrorType.QUERY_SECURITY_ACCESS_ERROR,
+                message="Access denied",
+                level=ErrorLevel.ERROR,
+            )
+        ),
+    )
+
+    report_schedule_mock = mocker.MagicMock()
+    report_schedule_mock.sql = "SELECT count(*) FROM secret_table"
+
+    command = AlertCommand(
+        report_schedule=report_schedule_mock,
+        execution_id=uuid4(),
+    )
+
+    with pytest.raises(SupersetSecurityException):
+        command._execute_query()
+
+    raise_for_access.assert_called_once()
+    _, kwargs = raise_for_access.call_args
+    assert kwargs["database"] is report_schedule_mock.database
+    assert kwargs["sql"] == "SELECT count(*) FROM secret_table"
+    assert kwargs["force_dataset_match"] is True
+    # The query must never run once access is denied.
+    report_schedule_mock.database.get_df.assert_not_called()
 
 
 def test_empty_query_result_with_operator_validator_returns_false_with_message(
